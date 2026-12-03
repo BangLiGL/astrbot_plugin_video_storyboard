@@ -3,7 +3,7 @@ SAOS-3624/dsh-video-storyboard (MIT), Copyright (c) 2026 SAOS-3624.
 Reference commit: d037c511dbc03a620baf86eb81a61d7e99c4589f
 https://github.com/SAOS-3624/dsh-video-storyboard
 The AstrBot chat integration and Python implementation are original adapter code.
-No upstream video footage, documentation images, model weights or binaries are bundled.
+No upstream video footage, documentation images or binaries are bundled.
 
 v0.4.0 additionally adapts scene-score, density-allocation and readability planning
 from dsh-video-storyboard v0.5.4 into sampling.py:
@@ -59,6 +59,23 @@ https://github.com/SAOS-3624/dsh-video-storyboard/tree/v0.7.6
 decode.py retains Apache-2.0. The AstrBot adaptation uses temporal edge maxima
 from its existing bounded scan and measures coverage from distinct decoded PTS.
 It retains fixed grids and does not use DSH-specific CLI or billing alignment.
+
+v0.8.1 adapts dsh-video-storyboard v0.8.1:
+Reference commit: fa4477c7d4afa7feba3ccffa1c5c7f950b3d9028
+https://github.com/SAOS-3624/dsh-video-storyboard/tree/v0.8.1
+Copyright 2026 SAOS-3624
+Copyright 2026 BangLiGL (Python adaptation and AstrBot-specific modifications)
+liquid.py and decode.py adapt src/storyboard/{features,cfc,shadow}.js for the
+bounded OpenCV scan and NumPy cut inference. danmaku.py adapts danmaku.js for
+bounded anonymous samples. preview.py adapts sprite-index.js validation and
+retry logic with time sampling and download/decode limits. These modules use Apache-2.0, see LICENSES/.
+lnn-model.json is the upstream project's own serialized cut model, copied
+unchanged from src/storyboard/lnn-model.json at the reference commit.
+SHA-256: 0a87e1d60c5a35217d86d27e835a743463600afd0a4508d19d61bddc9eac5928
+The upstream source notice is preserved in LICENSES/dsh-video-storyboard-NOTICE.txt.
+No separate license is specified upstream for the parameter file.
+The AstrBot integration checks subtitle timing against the selected part and
+uses Bilibili timeline thumbnails as optional, size-limited visual evidence.
 
 Interaction/workflow research references (no source code copied):
 https://github.com/SodaCodeSave/astrbot_plugin_biliread

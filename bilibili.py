@@ -15,6 +15,8 @@ import aiohttp
 from aiohttp.abc import AbstractResolver
 from bilibili_api import Credential, exceptions, video
 
+from .danmaku import fetch_danmaku
+
 BV = re.compile(r"(?<![A-Za-z0-9])BV[0-9A-Za-z]{10}(?![A-Za-z0-9])", re.I)
 URL = re.compile(r"https?://[^\s<>\"\\]+", re.I)
 BILI_SHARE_URL_PREFIX = re.compile(
@@ -50,6 +52,8 @@ def subtitle_failure(error):
 
 
 def subtitle_warning(state):
+    if state["status"] == "mismatch":
+        return "站点字幕明显长于当前分P，疑似来自其他视频，已整轨弃用。不能据此判断没有对白"
     if state["status"] == "login_required":
         return "站点字幕需要有效登录，当前未取得；检查B站登录凭据后可重试，不等于视频没有字幕"
     detail = {
@@ -141,7 +145,7 @@ class PublicResolver(AbstractResolver):
 
     async def resolve(self, host, port=0, family=socket.AF_INET):
         answers = await self.inner.resolve(host, port, family)
-        trusted_cdn = any(
+        trusted_cdn = host in {"api.bilibili.com", "comment.bilibili.com"} or any(
             host == domain or host.endswith("." + domain)
             for domain in ("bilivideo.com", "bilivideo.cn", "hdslb.com")
         )
@@ -185,14 +189,19 @@ class BiliClient:
                 continue
         raise VideoError("B站主备媒体节点均暂时不可用")
 
-    async def _get(self, url, max_bytes, target=None):
+    async def _get(self, url, max_bytes, target=None, *, auto_decompress=True):
         resolver = PublicResolver()
         connector = aiohttp.TCPConnector(resolver=resolver)
         timeout = aiohttp.ClientTimeout(total=120, connect=15)
         part = target.with_suffix(".part") if target else None
         try:
             async with aiohttp.ClientSession(
-                headers=HEADERS, timeout=timeout, connector=connector
+                headers=HEADERS
+                if auto_decompress
+                else {**HEADERS, "Accept-Encoding": "gzip, deflate"},
+                auto_decompress=auto_decompress,
+                timeout=timeout,
+                connector=connector,
             ) as client:
                 for _ in range(6):
                     check_url(url)
@@ -230,7 +239,7 @@ class BiliClient:
                         async for chunk in response.content.iter_chunked(65536):
                             raw.extend(chunk)
                             if len(raw) > max_bytes:
-                                raise VideoError("字幕数据过大")
+                                raise VideoError("站点返回的数据过大")
                         return bytes(raw)
                 raise VideoError("视频服务重定向次数过多")
         except OSError as error:
@@ -266,7 +275,7 @@ class BiliClient:
                     url = urljoin(url, target)
         raise VideoError("无法解析这个 B站短链")
 
-    async def fetch(self, ref, directory, on_info=None):
+    async def fetch(self, ref, directory, on_info=None, *, preview_options=None, need_audio=False):
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         credential = Credential(sessdata=self.config.get("sessdata") or None)
@@ -277,7 +286,9 @@ class BiliClient:
         if not pages or not 1 <= page <= len(pages):
             raise VideoError("视频分P不存在")
         part = pages[page - 1]
-        duration = float(part.get("duration") or info.get("duration") or 0)
+        duration = float(
+            part.get("duration") or (info.get("duration") if len(pages) == 1 else 0) or 0
+        )
         if not 0 < duration <= int(self.config.get("max_duration_seconds", 600)):
             raise VideoError("这段视频时长未知或超过允许分析的时长")
         result = {
@@ -295,7 +306,40 @@ class BiliClient:
         }
         if on_info:
             await on_info(result)
-        await self._subtitles(item, part["cid"], result)
+        cid = part["cid"]
+        await self._subtitles(item, cid, result)
+        if self.config.get("include_danmaku", False):
+            try:
+                total = (info.get("stat") or {}).get("danmaku") if len(pages) == 1 else None
+                sample = await fetch_danmaku(self, cid, total)
+                if sample:
+                    result["danmaku"] = sample
+            except Exception:
+                result["warnings"].append("本次未取得弹幕样本，无法判断观众反应")
+        # Keep the full media path when a transcript needs repair or STT needs audio.
+        if preview_options is not None and (
+            result["segments"]
+            or (not need_audio and result["site_subtitle"]["status"] in {"none", "empty"})
+        ):
+            from .preview import preview_storyboard
+
+            try:
+                result["preview"] = await asyncio.wait_for(
+                    preview_storyboard(
+                        self, ref["bvid"], cid, duration, directory, preview_options
+                    ),
+                    timeout=20,
+                )
+            except DiskSpaceError:
+                raise
+            except Exception:
+                result["warnings"].append("B站预览图不可用，本次改用常规分镜")
+            else:
+                result["audio_state"] = "unknown"
+                result["warnings"].append(
+                    "画面来自B站进度条预览，仅供粗看。未下载音轨或读取内嵌字幕"
+                )
+                return result
         try:
             streams = await item.get_download_url(cid=part["cid"])
             dash = streams.get("dash") or {}
@@ -350,7 +394,7 @@ class BiliClient:
                 else "视频画面下载失败，当前只能依据已取得的字幕理解，不能声称看到了画面"
             )
         if not result.get("video_path") and not result["segments"]:
-            if result["site_subtitle"]["status"] in {"failed", "login_required"}:
+            if result["site_subtitle"]["status"] in {"failed", "login_required", "mismatch"}:
                 raise VideoError(
                     subtitle_warning(result["site_subtitle"])
                     + "；本次视频画面也未取得，暂时无法理解内容"
@@ -403,6 +447,13 @@ class BiliClient:
                 rows.append(
                     {"from": start, "to": end, "text": row["content"][:2000], "timing": "subtitle"}
                 )
+            duration = result.get("duration") or 0
+            last_end = max((row["to"] for row in rows), default=0)
+            if duration > 0 and last_end / duration > 1.3:
+                state = {"status": "mismatch", "end_seconds": last_end}
+                result["site_subtitle"] = state
+                result["warnings"].append(subtitle_warning(state))
+                return
             language = str(selected.get("lan", ""))
             result["site_subtitle"] = {"status": "available" if rows else "empty"}
             if re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", language):

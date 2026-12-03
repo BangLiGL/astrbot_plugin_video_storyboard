@@ -23,7 +23,7 @@ def retryable_text_gap(record):
         return False
     return (
         record.get("transcript_status") in {"failed", "subtitle_failed"}
-        or record.get("site_subtitle", {}).get("status") in {"failed", "login_required"}
+        or record.get("site_subtitle", {}).get("status") in {"failed", "login_required", "mismatch"}
         or record.get("embedded_subtitle") in {"failed", "unreadable"}
         # Recognize pre-v0.7.0 degraded results without clearing their group memories.
         or any("站点字幕不可用" in warning for warning in record.get("warnings", []))
@@ -95,6 +95,8 @@ class Knowledge:
                 "warnings",
                 "visual",
                 "coverage",
+                "visual_source",
+                "detector",
             )
             if k in record
         }
@@ -162,7 +164,7 @@ class Knowledge:
     def retrieve(self, origin, text, limit=2):
         with self.connect() as db:
             rows = db.execute(
-                "SELECT record,seen FROM memories WHERE scope=? ORDER BY seen DESC LIMIT 100",
+                "SELECT record,seen FROM memories WHERE scope=? ORDER BY seen DESC,rowid DESC LIMIT 100",
                 (self.scope(origin),),
             ).fetchall()
         followup = bool(
@@ -172,8 +174,18 @@ class Knowledge:
         )
         query = terms(text)
         ranked = []
-        for index, (raw, seen) in enumerate(rows):
+        # A fresh reading may have rejected an older, unrelated site transcript.
+        # Keep past records on disk but rank only the latest reading of each part.
+        parts = set()
+        index = -1
+        for raw, seen in rows:
             record = json.loads(raw)
+            if record.get("bvid"):
+                part = (record["bvid"], record.get("page", 1))
+                if part in parts:
+                    continue
+                parts.add(part)
+            index += 1
             haystack = terms(record.get("title", "") + " " + record.get("understanding", ""))
             score = len(query & haystack)
             if score >= 2 or (followup and index < 2 and time.time() - seen < 1800):
