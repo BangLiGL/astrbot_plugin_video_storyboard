@@ -24,6 +24,45 @@ class SubtitleTests(unittest.IsolatedAsyncioTestCase):
         await self.client._subtitles(self.item, 1, result)
         return result
 
+    async def test_mismatch_uses_latest_valid_end_and_strict_ratio(self):
+        self.item.get_subtitle.return_value = {
+            "subtitles": [{"lan": "ai-zh", "subtitle_url": "https://example.com/cc"}]
+        }
+        for duration, end, reject in (
+            (137, 421, True),
+            (100, 130, False),
+            (100, 130.01, True),
+            (137, 51, False),
+            (None, 421, False),
+            (0, 421, False),
+        ):
+            with self.subTest(duration=duration, end=end):
+                self.client._get.return_value = json.dumps(
+                    {
+                        "body": [
+                            {"from": 1, "to": end, "content": "foreign-text"},
+                            {"from": 0, "to": 1, "content": "earlier"},
+                            {"from": 1, "to": 9999, "content": "  "},
+                        ]
+                    }
+                ).encode()
+                result = {
+                    "duration": duration,
+                    "segments": [],
+                    "warnings": [],
+                    "transcript_source": "none",
+                }
+                await self.client._subtitles(self.item, 1, result)
+                if reject:
+                    self.assertEqual(
+                        result["site_subtitle"], {"status": "mismatch", "end_seconds": end}
+                    )
+                    self.assertNotIn("foreign-text", str(result))
+                    self.assertEqual(result["segments"], [])
+                    self.assertTrue(base.knowledge.retryable_text_gap(result))
+                else:
+                    self.assertEqual(result["transcript_source"], "bilibili_subtitle")
+
     async def test_missing_and_login_gated_subtitles_have_distinct_states(self):
         for metadata, state in (
             ({"subtitles": []}, "none"),
@@ -103,6 +142,22 @@ class SubtitleTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RecoveryCacheTests(unittest.TestCase):
+    def test_new_reading_supersedes_stale_part_even_when_old_keywords_match(self):
+        with tempfile.TemporaryDirectory() as folder:
+            kb = base.knowledge.Knowledge(Path(folder) / "knowledge.sqlite3")
+            for key, page, text in (
+                ("other", 2, "second"),
+                ("old", 1, "wrong transcript"),
+                ("new", 1, "correct"),
+            ):
+                kb.remember(
+                    "group", key, {"bvid": "BV1GJ411x7h7", "page": page, "understanding": text}
+                )
+            results = kb.retrieve("group", "刚才那个视频 wrong transcript")
+            self.assertEqual([r["understanding"] for r in results], ["correct", "second"])
+            with kb.connect() as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM memories").fetchone()[0], 3)
+
     def test_degraded_cache_expires_in_five_minutes_without_deleting_memories(self):
         with tempfile.TemporaryDirectory() as folder:
             kb = base.knowledge.Knowledge(Path(folder) / "knowledge.sqlite3")
@@ -169,6 +224,29 @@ class PipelineRecoveryTests(unittest.IsolatedAsyncioTestCase):
     tearDownClass = classmethod(base.MediaTests.tearDownClass.__func__)
     asyncSetUp = base.MediaTests.asyncSetUp
     asyncTearDown = base.MediaTests.asyncTearDown
+
+    async def test_rejected_site_track_recovers_with_accurate_source(self):
+        self.metadata["site_subtitle"] = {"status": "mismatch", "end_seconds": 421}
+        self.metadata["warnings"] = [base.bili.subtitle_warning(self.metadata["site_subtitle"])]
+        embedded = [{"from": 0, "to": 1, "text": "local CC"}]
+        for page, rows, source in (
+            (1, embedded, "embedded_subtitle"),
+            (2, [], "astrbot_stt_chunks"),
+        ):
+            with patch.object(
+                base.analysis,
+                "embedded_subtitles",
+                return_value=(rows, "available" if rows else "none"),
+            ):
+                record = await self.analyzer.understand(
+                    {"bvid": "BV1GJ411x7h7", "page": page}, "group", "scope"
+                )
+            self.assertEqual(record["transcript_source"], source)
+            self.assertEqual(record["site_subtitle"]["status"], "mismatch")
+            self.assertFalse(base.knowledge.retryable_text_gap(record))
+            payload = json.loads(self.context.llm_generate.call_args.kwargs["prompt"])
+            self.assertEqual(payload["transcript_source"], source)
+            self.assertIn("整轨弃用", str(payload["warnings"]))
 
     async def test_no_usable_modality_keeps_actual_subtitle_failure_in_error(self):
         self.config.update(vision_provider_id="chat", stt_provider_id="")

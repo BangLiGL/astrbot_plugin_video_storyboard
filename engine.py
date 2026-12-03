@@ -49,7 +49,9 @@ def storyboard(video_path, directory, cells=12, cancel=None, options=None):
         if source_w <= 0 or source_h <= 0:
             raise VideoError("视频解码失败，无法取得画面尺寸")
         capture.release()
-        scan = scan_video(video_path, fps, duration, cancel)
+        scan = scan_video(
+            video_path, fps, duration, cancel, detector=options.get("storyboard_detector", "lnn")
+        )
         crop = None
         content_w, content_h = source_w, source_h
         if scan["content_bounds"]:

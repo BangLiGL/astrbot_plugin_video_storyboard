@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 SAOS-3624
 # Copyright 2026 BangLiGL
-"""Bounded decoding adapted from dsh-video-storyboard through v0.6.7.
+"""Bounded decoding adapted from dsh-video-storyboard through v0.8.1.
 
 Python subprocess lifecycle, PTS matching and AstrBot resource limits are local
 adaptations. See NOTICE and LICENSES/Apache-2.0.txt.
@@ -18,6 +18,7 @@ import cv2
 import imageio_ffmpeg
 import numpy as np
 
+from . import liquid
 from .bilibili import VideoError
 from .sampling import hsv_distance, motion_floor, motion_score, normalize_changes, scene_cuts
 
@@ -117,7 +118,27 @@ def content_bounds(row_peaks, column_peaks):
     return left, top, right, bottom
 
 
-def scan_video(path, fps, duration, cancel):
+def select_cuts(classic, rows, rate, duration, cancel, scoring):
+    """Apply the upstream minimum count ratio to final classic cuts, allowing ties."""
+    try:
+        predicted, threshold = liquid.predict(rows, rate, duration, cancel)
+    except VideoError:
+        raise
+    except Exception as exc:
+        scoring["fallback"] = f"model_error:{type(exc).__name__}"
+        return classic
+    scoring.update(lnn_cuts=len(predicted), threshold=threshold)
+    if not predicted:
+        scoring["fallback"] = "no_cuts"
+    elif len(predicted) < 0.4 * len(classic):
+        scoring["fallback"] = "too_few_cuts"
+    else:
+        scoring["detector"] = "lnn"
+        return predicted
+    return classic
+
+
+def scan_video(path, fps, duration, cancel, *, detector="classic"):
     # At most 14,400 tiny frames; long/high-FPS sources cannot grow memory unboundedly.
     rate = min(fps, 24.0, 14400 / duration)
     means, rows, peaks = [], np.zeros(36), np.zeros(36)
@@ -125,6 +146,9 @@ def scan_video(path, fps, duration, cancel):
     scores, absolute, long_scores, ring = [], [], [], []
     lag = max(1, round(0.4 * rate))
     previous = None
+    scoring = {"requested": detector, "detector": "classic", "mode": "mc"}
+    features, previous_features = [], None
+    use_model = detector == "lnn"
     with process(
         [
             "-v",
@@ -165,14 +189,28 @@ def scan_video(path, fps, duration, cancel):
             peaks = np.maximum(peaks, value.max(axis=1))
             column_peaks = np.maximum(column_peaks, value.max(axis=0))
             at = index / rate
+            adjacent = distant = motion = 0.0
             if previous is not None:
-                scores.append((at, motion_score(previous, hsv)))
-                absolute.append((at, hsv_distance(previous, hsv)))
+                motion = motion_score(previous, hsv)
+                adjacent = hsv_distance(previous, hsv)
+                scores.append((at, motion))
+                absolute.append((at, adjacent))
             if len(ring) == lag:
-                long_scores.append((at, hsv_distance(ring[index % lag], hsv)))
+                distant = hsv_distance(ring[index % lag], hsv)
+                long_scores.append((at, distant))
                 ring[index % lag] = hsv
             else:
                 ring.append(hsv)
+            if use_model:
+                try:
+                    row, previous_features = liquid.features(
+                        hsv, previous_features, adjacent, distant, motion
+                    )
+                    features.append(row)
+                except Exception as exc:
+                    # A partial sequence must never be interpreted on a shifted timeline.
+                    use_model = False
+                    scoring["fallback"] = f"feature_error:{type(exc).__name__}"
             previous = hsv
     if not means:
         raise VideoError("无法解码视频画面")
@@ -191,6 +229,11 @@ def scan_video(path, fps, duration, cancel):
         mode="mc",
         absolute_scores=normalize_changes(absolute, means, bars),
     )
+    scoring.update(classic_cuts=len(cuts), cut_floor=round(motion_floor(normalized) * 255, 2))
+    if use_model:
+        cuts = select_cuts(cuts, features, rate, duration, cancel, scoring)
+    if cancel.is_set():
+        raise VideoError("视频处理已取消")
     return {
         "scores": normalized,
         "cuts": cuts,
@@ -199,7 +242,7 @@ def scan_video(path, fps, duration, cancel):
         "bars": round(bars, 3),
         "content_bounds": content_bounds(peaks, column_peaks),
         "rate": rate,
-        "scoring": {"mode": "mc", "cut_floor": round(motion_floor(normalized) * 255, 2)},
+        "scoring": scoring,
     }
 
 
